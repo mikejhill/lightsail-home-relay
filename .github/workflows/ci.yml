@@ -1,0 +1,107 @@
+name: CI
+
+# No job here has AWS access, so it is safe for pull requests from forks.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRIVY_VERSION: 0.77.0
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+  CHECKOV_VERSION: 3.4.20
+  TERRAFORM_DOCS_VERSION: v0.25.1
+
+jobs:
+  terraform:
+    name: Terraform checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+      - name: Install Trivy, Checkov, and terraform-docs
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP/bin" trivy
+          GOBIN="$RUNNER_TEMP/bin" go install "github.com/terraform-docs/terraform-docs@$TERRAFORM_DOCS_VERSION"
+          pipx install "checkov==$CHECKOV_VERSION"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: python3 scripts/check.py fmt lock
+      - run: python3 scripts/check.py validate
+        if: ${{ !cancelled() }}
+      - run: python3 scripts/check.py tflint
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: python3 scripts/check.py trivy
+        if: ${{ !cancelled() }}
+      - run: python3 scripts/check.py checkov
+        if: ${{ !cancelled() }}
+      - run: python3 scripts/check.py docs
+        if: ${{ !cancelled() }}
+      - run: python3 scripts/check.py test
+        if: ${{ !cancelled() }}
+
+  text:
+    name: Shell and Markdown
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck modules/relay/files/bootstrap.sh tests/e2e/run.sh
+      - if: ${{ !cancelled() }}
+        run: npx --yes markdownlint-cli2@0.23.0 "**/*.md" "#CHANGELOG.md"
+
+  e2e:
+    name: End to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - run: sudo modprobe wireguard
+      - run: tests/e2e/run.sh
+
+  ci-pass:
+    name: ci-pass
+    if: always()
+    needs: [terraform, text, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all jobs passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::A required job ended with '$r'"; exit 1; }
+          done

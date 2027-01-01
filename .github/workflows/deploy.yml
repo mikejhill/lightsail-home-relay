@@ -1,0 +1,131 @@
+name: Deploy
+
+# Plans with a read-only AWS role, then applies exactly that plan after a reviewer approves
+# the aws-apply environment. Logs in a public repository are public, so the plan's text
+# never appears here: only which resources change, and how.
+on:
+  push:
+    branches: [main]
+    paths:
+      - live/relay/**
+      - modules/relay/**
+      - "!**/*.md"
+      - "!modules/relay/examples/**"
+      - "!modules/relay/tests/**"
+  workflow_dispatch:
+    inputs:
+      console_ssh:
+        description: Open the console terminal (port 22, from the Lightsail console only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  PLAN_KEY: lightsail-home-relay/plans/${{ github.run_id }}-${{ github.run_attempt }}.tfplan
+
+jobs:
+  plan:
+    name: Plan
+    if: vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: aws-plan
+    permissions:
+      contents: read
+      id-token: write # short-lived AWS sign-in
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+      plan_key: ${{ env.PLAN_KEY }}
+    defaults:
+      run:
+        working-directory: live/relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          mask-aws-account-id: true
+      - name: Plan
+        id: plan
+        env:
+          STATE_BUCKET: ${{ secrets.STATE_BUCKET }}
+          TF_VAR_home_public_key: ${{ vars.HOME_PUBLIC_KEY }}
+          SSH_PUBLIC_KEY: ${{ vars.SSH_PUBLIC_KEY }}
+          BUDGET_ALERT_EMAILS: ${{ secrets.BUDGET_ALERT_EMAILS }}
+          TF_VAR_console_ssh_enabled: ${{ inputs.console_ssh || false }}
+        run: |
+          # Optional settings: an empty value would not mean "use the default".
+          if [ -n "$SSH_PUBLIC_KEY" ]; then export TF_VAR_ssh_public_key="$SSH_PUBLIC_KEY"; fi
+          if [ -n "$BUDGET_ALERT_EMAILS" ]; then export TF_VAR_budget_alert_emails="$BUDGET_ALERT_EMAILS"; fi
+          terraform init -input=false -lockfile=readonly -backend-config="bucket=$STATE_BUCKET" > /dev/null
+          # The plan role cannot write the state, so it takes no lock. Apply refuses a plan
+          # made from an older state.
+          code=0
+          terraform plan -input=false -lock=false -detailed-exitcode -out=relay.tfplan > /dev/null || code=$?
+          case "$code" in
+            0) echo "changes=false" >> "$GITHUB_OUTPUT"; echo "No changes." | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            2) echo "changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$code" ;;
+          esac
+      - name: Summarize and save the plan
+        if: steps.plan.outputs.changes == 'true'
+        env:
+          STATE_BUCKET: ${{ secrets.STATE_BUCKET }}
+        run: |
+          {
+            echo "| Action | Resource |"
+            echo "| --- | --- |"
+            terraform show -json relay.tfplan | jq -r '.resource_changes[]
+              | select(.change.actions != ["no-op"])
+              | "| \(.change.actions | join(", then ")) | `\(.address)` |"'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          aws s3 cp --only-show-errors relay.tfplan "s3://$STATE_BUCKET/$PLAN_KEY"
+
+  apply:
+    name: Apply
+    needs: plan
+    if: needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: aws-apply
+    permissions:
+      contents: read
+      id-token: write # short-lived AWS sign-in
+    defaults:
+      run:
+        working-directory: live/relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          mask-aws-account-id: true
+      - name: Apply the approved plan
+        env:
+          STATE_BUCKET: ${{ secrets.STATE_BUCKET }}
+          SAVED_PLAN: ${{ needs.plan.outputs.plan_key }}
+        run: |
+          terraform init -input=false -lockfile=readonly -backend-config="bucket=$STATE_BUCKET" > /dev/null
+          aws s3 cp --only-show-errors "s3://$STATE_BUCKET/$SAVED_PLAN" relay.tfplan
+          terraform apply -input=false relay.tfplan > /dev/null
+          echo "Applied." | tee -a "$GITHUB_STEP_SUMMARY"
