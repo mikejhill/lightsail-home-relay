@@ -87,6 +87,8 @@ config redirect
     option reflection '0'
 ```
 
+Check your other rules for `option src '*'`. It includes the tunnel, so an accept rule with it needs a rule above it that rejects everything from `relay`.
+
 ## 5. Check It, Then Publish the Name
 
 1. On the relay, `sudo wg show wg0 latest-handshakes` shows a recent time.
