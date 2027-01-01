@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - run: shellcheck modules/relay/files/bootstrap.sh tests/e2e/run.sh
       - if: ${{ !cancelled() }}
-        run: npx --yes markdownlint-cli2@0.23.0 "**/*.md" "#CHANGELOG.md"
+        run: npx --yes markdownlint-cli2@0.23.0 "**/*.md"
 
   e2e:
     name: End to end

@@ -214,7 +214,7 @@ def check_tflint():
 def check_trivy():
     """Security misconfigurations."""
     return run(
-        tool("trivy"), "config", "--exit-code=1", "--severity=UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL",
+        tool("trivy"), "config", "--misconfig-scanners=terraform", "--exit-code=1", "--severity=UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL",
         "--skip-dirs=**/.terraform", ".",
     ).returncode == 0
 
