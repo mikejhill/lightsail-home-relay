@@ -115,8 +115,8 @@ check "Port 80 is closed" refuses connects "$relay_ip" 80
 check "Port 8443 is closed" refuses connects "$relay_ip" 8443
 check "Home's port 8443 answers on the tunnel itself" docker exec "$home" timeout 3 bash -c 'exec 3<>/dev/tcp/10.77.0.2/8443'
 check "No other port at home can be reached through the relay" refuses connects 10.77.0.2 8443
-check "The private key is readable by root only" docker exec "$relay" sh -c 'test "$(stat -c %a:%U /etc/wireguard/wg0.key)" = 600:root'
 # shellcheck disable=SC2016 # expanded inside the container
+check "The private key is readable by root only" docker exec "$relay" sh -c 'test "$(stat -c %a:%U /etc/wireguard/wg0.key)" = 600:root'
 check "The setup log does not hold the private key" refuses grep -qF "$(docker exec "$relay" cat /etc/wireguard/wg0.key)" "$work/setup.log"
 check "Security updates may restart the server" docker exec "$relay" sh -c \
   'apt-config dump | grep -q "Automatic-Reboot \"true\"" && apt-config dump | grep -q "Automatic-Reboot-Time \"08:30\"" && apt-config dump | grep -q "Periodic::Unattended-Upgrade \"1\""'
